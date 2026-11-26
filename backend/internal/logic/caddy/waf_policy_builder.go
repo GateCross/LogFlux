@@ -64,9 +64,9 @@ var wafPolicyCRSTuningPresets = map[string]policyCRSTuningPreset{
 //
 // 全部使用 ctl:ruleRemoveById / ctl:ruleRemoveTargetById 做定点排除。不要改成
 // ctl:ruleEngine=Off：那会让该路径上的 SQLi、XSS 等全部规则失效。
-const managedCrsExclusionRules = `# 管理 API 的请求体是 Caddyfile 原文，会命中 SSRF、协议类规则；
-# 只关请求体读取，URI 与 Host 仍参与检测。
-SecRule REQUEST_URI "@beginsWith /api/" "id:1000100,phase:1,pass,nolog,noauditlog,ctl:requestBodyAccess=Off"
+const managedCrsExclusionRules = `# 仅对保存 Caddyfile 等管理面请求体端点关闭请求体检查，避免配置原文触发 SSRF、协议类误报；
+# 只关请求体读取，URI 与 Host 仍参与检测，业务站点的通用 /api/ 不在此放行。
+SecRule REQUEST_URI "@rx ^/api/caddy/(config|waf/simple-config|sites)" "id:1000100,phase:1,pass,nolog,noauditlog,ctl:requestBodyAccess=Off"
 
 # Proxmox VE：订阅接口的 localhost 被当作 SSRF（934190）、noVNC 的 package.json
 # 命中受限文件（930130）、VNC ticket 的 base64 含 +/= 被当作 SQL 运算符（942120）。
@@ -333,6 +333,18 @@ func buildWafPolicyDirectives(policy *wafmodel.WafPolicy) (string, error) {
 		"",
 		managedCrsExclusionRules,
 	)
+
+	if customDirectives := resolveSimpleWafCustomDirectives(policy); customDirectives != "" {
+		// 反引号会截断 Caddyfile 中的 directives `...` 块并引发语法破坏，必须在输出前拦截。
+		if strings.Contains(customDirectives, "`") {
+			return "", fmt.Errorf("自定义排除指令不能包含反引号")
+		}
+		lines = append(lines,
+			"",
+			"# 自定义误报排除规则",
+			customDirectives,
+		)
+	}
 
 	return strings.Join(lines, "\n"), nil
 }

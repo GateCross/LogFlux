@@ -1,6 +1,7 @@
 package caddy
 
 import (
+	commonmodel "logflux/model/common"
 	wafmodel "logflux/model/waf"
 	"strings"
 	"testing"
@@ -60,6 +61,14 @@ func TestBuildWafPolicyDirectivesDeterministic(t *testing.T) {
 	// CRS 4.x 不再读取裸 tx.paranoia_level，出现即说明回退到了失效写法。
 	if strings.Contains(first, "tx.paranoia_level") {
 		t.Fatalf("directives must not use tx.paranoia_level, output=%q", first)
+	}
+
+	// 管理面请求体排除规则只能匹配管理端点，不能放行业务站点的通用 /api/。
+	if !strings.Contains(first, `SecRule REQUEST_URI "@rx ^/api/caddy/(config|waf/simple-config|sites)"`) {
+		t.Fatalf("expected narrowed management API exclusion rule, output=%q", first)
+	}
+	if strings.Contains(first, `@beginsWith /api/`) {
+		t.Fatalf("directives must not bypass request body inspection for all /api/, output=%q", first)
 	}
 }
 
@@ -167,5 +176,53 @@ func TestBuildWafPolicyDirectivesOutOfRange(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "requestBodyLimit 过大") {
 		t.Fatalf("expected requestBodyLimit too large error, got %v", err)
+	}
+}
+
+func TestBuildWafPolicyDirectivesCustomDirectives(t *testing.T) {
+	basePolicy := func(custom string) *wafmodel.WafPolicy {
+		return &wafmodel.WafPolicy{
+			EngineMode:                  "on",
+			AuditEngine:                 "relevantonly",
+			AuditLogFormat:              "json",
+			AuditRelevantStatus:         "^(5[0-9][0-9]|40[0-35-9]|4[1-9][0-9])$",
+			RequestBodyAccess:           true,
+			RequestBodyLimit:            10485760,
+			RequestBodyNoFilesLimit:     1048576,
+			CrsTemplate:                 "low_fp",
+			CrsParanoiaLevel:            1,
+			CrsInboundAnomalyThreshold:  5,
+			CrsOutboundAnomalyThreshold: 4,
+			Config: commonmodel.JSONMap{
+				simpleWafCustomDirectivesKey: custom,
+			},
+		}
+	}
+
+	custom := "SecRule REQUEST_URI \"@beginsWith /webhook\" \"id:1000900,phase:1,pass,nolog,ctl:ruleRemoveById=942100\""
+	directives, err := buildWafPolicyDirectives(basePolicy("\r\n  " + custom + "  \r\n"))
+	if err != nil {
+		t.Fatalf("buildWafPolicyDirectives() error = %v", err)
+	}
+	if !strings.Contains(directives, "# 自定义误报排除规则\n"+custom) {
+		t.Fatalf("expected custom directives block at tail, output=%q", directives)
+	}
+	if strings.LastIndex(directives, custom) < strings.LastIndex(directives, "id:1000302") {
+		t.Fatalf("custom directives must follow built-in exclusions, output=%q", directives)
+	}
+
+	// 写入 Caddyfile 后仍须排在 CRS 规则加载之前。
+	config := renderWafProtectSnippet("\n") + "\nexample.com {\n  import waf_protect\n}\n"
+	updated, err := applyWafPolicyToCaddyConfig(config, directives)
+	if err != nil {
+		t.Fatalf("applyWafPolicyToCaddyConfig() error = %v", err)
+	}
+	if strings.Index(updated, managedCRSRulesInclude) < strings.Index(updated, "id:1000900") {
+		t.Fatalf("custom directives must precede CRS include, output=\n%s", updated)
+	}
+
+	// 包含反引号的自定义指令必须被拦截，避免截断 Caddyfile directives 块。
+	if _, err := buildWafPolicyDirectives(basePolicy("SecAction \"id:1000901\" `")); err == nil || !strings.Contains(err.Error(), "反引号") {
+		t.Fatalf("expected backtick rejection error, got %v", err)
 	}
 }

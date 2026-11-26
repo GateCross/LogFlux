@@ -57,9 +57,10 @@ type (
 		AutoCheck    bool   `json:"autoCheck"`
 		AutoDownload bool   `json:"autoDownload"`
 		AutoActivate bool   `json:"autoActivate"`
-		LastRelease  string `json:"lastRelease"`
-		LastError    string `json:"lastError"`
-		CreatedAt    string `json:"createdAt"`
+		LastRelease   string `json:"lastRelease"`
+		LastError     string `json:"lastError"`
+		LastCheckedAt string `json:"lastCheckedAt,optional"`
+		CreatedAt     string `json:"createdAt"`
 		UpdatedAt    string `json:"updatedAt"`
 	}
 	WafSourceListResp {
@@ -98,6 +99,7 @@ type (
 		RequestBodyLimit            int64    `json:"requestBodyLimit,optional"`
 		RequestBodyNoFilesLimit     int64    `json:"requestBodyNoFilesLimit,optional"`
 		SiteAddresses               []string `json:"siteAddresses,optional"` // 为空时默认使用全部可识别站点
+		CustomDirectives            string   `json:"customDirectives,optional"` // 自定义排除指令（追加在内置排除之后）
 		BaseHash                    string   `json:"baseHash,optional"`      // 编辑起点配置哈希；不一致说明他人已改
 	}
 	CrsRuleItem {
@@ -126,6 +128,7 @@ type (
 		CaddyVersion                string          `json:"caddyVersion,optional"`
 		Actions                     []string        `json:"actions,optional"`
 		Directives                  string          `json:"directives,optional"`
+		CustomDirectives            string          `json:"customDirectives,optional"`
 		Config                      string          `json:"config,optional"`
 		Message                     string          `json:"message,optional"`
 		RulesInfo                   *CrsRuleSummary `json:"rulesInfo,optional"`
@@ -160,6 +163,7 @@ type (
 		Method        string `json:"method"`
 		Uri           string `json:"uri"`
 		UserAgent     string `json:"userAgent"`
+		RawJson       string `json:"rawJson,optional"`
 	}
 	WafEventListResp {
 		List  []WafEventItem `json:"list"`

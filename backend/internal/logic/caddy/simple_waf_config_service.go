@@ -23,6 +23,9 @@ const simpleWafDefaultPolicyName = "default-global-policy"
 // import waf_protect 决定，这里只保存用户的意图，刷新后不再丢。
 const simpleWafSiteAddressesKey = "siteAddresses"
 
+// simpleWafCustomDirectivesKey 是策略 Config 里保存自定义误报排除指令的键。
+const simpleWafCustomDirectivesKey = "customDirectives"
+
 type simpleWafConfigService struct {
 	ctx    context.Context
 	svcCtx *svc.ServiceContext
@@ -38,6 +41,7 @@ type simpleWafNormalizedConfig struct {
 	RequestBodyLimit        int64
 	RequestBodyNoFilesLimit int64
 	SiteAddresses           []string
+	CustomDirectives        string
 }
 
 type simpleWafCandidate struct {
@@ -309,6 +313,7 @@ func (s *simpleWafConfigService) buildResponse(server *caddymodel.CaddyServer, p
 		resp.RequestBodyLimit = normalizePolicyRequestBodyLimit(policy.RequestBodyLimit, 10*1024*1024)
 		resp.RequestBodyNoFilesLimit = normalizePolicyRequestBodyLimit(policy.RequestBodyNoFilesLimit, 1024*1024)
 		resp.Enabled = policy.Enabled && resp.Mode != "off"
+		resp.CustomDirectives = resolveSimpleWafCustomDirectives(policy)
 	}
 	if snapshot != nil {
 		resp.Integrated = snapshot.OrderReady && snapshot.SnippetReady && snapshot.DirectiveReady && len(snapshot.ImportedSites) > 0
@@ -350,6 +355,18 @@ func resolveSimpleWafSiteAddresses(policy *wafmodel.WafPolicy, importedSites []s
 		}
 	}
 	return append([]string{}, importedSites...)
+}
+
+// resolveSimpleWafCustomDirectives 读取策略里保存的自定义排除指令并统一换行符。
+func resolveSimpleWafCustomDirectives(policy *wafmodel.WafPolicy) string {
+	if policy == nil || policy.Config == nil {
+		return ""
+	}
+	raw, ok := policy.Config[simpleWafCustomDirectivesKey].(string)
+	if !ok {
+		return ""
+	}
+	return strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
 }
 
 func normalizeSimpleWafConfigReq(req *types.SimpleWafConfigUpdateReq) (simpleWafNormalizedConfig, error) {
@@ -416,6 +433,11 @@ func normalizeSimpleWafConfigReq(req *types.SimpleWafConfigUpdateReq) (simpleWaf
 		siteAddresses = append(siteAddresses, trimmed)
 	}
 
+	customDirectives := strings.ReplaceAll(strings.TrimSpace(req.CustomDirectives), "\r\n", "\n")
+	if strings.Contains(customDirectives, "`") {
+		return simpleWafNormalizedConfig{}, fmt.Errorf("自定义排除指令不能包含反引号")
+	}
+
 	return simpleWafNormalizedConfig{
 		Enabled:                 enabled,
 		Mode:                    mode,
@@ -425,6 +447,7 @@ func normalizeSimpleWafConfigReq(req *types.SimpleWafConfigUpdateReq) (simpleWaf
 		RequestBodyLimit:        requestBodyLimit,
 		RequestBodyNoFilesLimit: requestBodyNoFilesLimit,
 		SiteAddresses:           siteAddresses,
+		CustomDirectives:        customDirectives,
 	}, nil
 }
 
@@ -459,6 +482,11 @@ func applySimpleWafConfigToPolicy(config simpleWafNormalizedConfig, policy *wafm
 	}
 	// 直接存 []string：JSONMap 落库时统一走 json.Marshal，读回时由解析器还原。
 	policy.Config[simpleWafSiteAddressesKey] = config.SiteAddresses
+	if config.CustomDirectives == "" {
+		delete(policy.Config, simpleWafCustomDirectivesKey)
+	} else {
+		policy.Config[simpleWafCustomDirectivesKey] = config.CustomDirectives
+	}
 
 	return ensurePolicyCRSTuning(policy)
 }
@@ -555,6 +583,26 @@ func buildSimpleWafCandidateConfig(db *gorm.DB, currentConfig, directives string
 			}
 			if changed {
 				actions = append(actions, fmt.Sprintf("为站点 %s 挂载 waf_protect", siteAddress))
+			}
+		}
+
+		// 仅在显式勾选了站点子集时卸载未勾选站点；SiteAddresses 为空时沿用全量站点语义，避免误删。
+		if len(config.SiteAddresses) > 0 {
+			targetSet := make(map[string]struct{}, len(targetSites))
+			for _, siteAddress := range targetSites {
+				targetSet[siteAddress] = struct{}{}
+			}
+			for _, importedSite := range snapshot.ImportedSites {
+				if _, keep := targetSet[importedSite]; keep {
+					continue
+				}
+				nextConfig, changed, err = removeSiteImport(nextConfig, importedSite)
+				if err != nil {
+					return "", nil, nil, err
+				}
+				if changed {
+					actions = append(actions, fmt.Sprintf("取消站点 %s 的 waf_protect 挂载", importedSite))
+				}
 			}
 		}
 
