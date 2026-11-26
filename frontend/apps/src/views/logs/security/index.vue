@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { TableColumnsType } from 'antdv-next';
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
@@ -8,7 +9,11 @@ import {
   Card,
   Col,
   DatePicker,
+  Descriptions,
+  DescriptionsItem,
+  Drawer,
   Input,
+  message,
   Row,
   Select,
   Space,
@@ -118,10 +123,12 @@ const trendTotals = computed(() => stats.value?.trend?.map((item) => item.total)
 const trendBlockeds = computed(() => stats.value?.trend?.map((item) => item.blocked) ?? []);
 const geoWorldData = computed(() => stats.value?.countries ?? []);
 
+type TopBoardKind = 'rule' | 'ip' | 'host';
+
 const topBoards = computed(() => [
-  { title: 'Top 攻击规则', items: stats.value?.topRules ?? [] },
-  { title: 'Top 攻击 IP', items: stats.value?.topIps ?? [] },
-  { title: 'Top 防护站点', items: stats.value?.topHosts ?? [] },
+  { kind: 'rule' as TopBoardKind, title: 'Top 攻击规则', items: stats.value?.topRules ?? [] },
+  { kind: 'ip' as TopBoardKind, title: 'Top 攻击 IP', items: stats.value?.topIps ?? [] },
+  { kind: 'host' as TopBoardKind, title: 'Top 防护站点', items: stats.value?.topHosts ?? [] },
 ]);
 
 /** CRS 严重度展示：数字 1-5 映射为可读标签 */
@@ -151,6 +158,7 @@ const filters = reactive({
   action: 'all' as 'all' | 'block' | 'detect',
   ruleId: '',
   clientIp: '',
+  host: '',
   keyword: '',
   timeRange: undefined as [Dayjs, Dayjs] | undefined,
 });
@@ -176,6 +184,7 @@ const listParams = computed<CaddyWafEventApi.WafEventListParams>(() => {
     action: filters.action === 'all' ? undefined : filters.action,
     ruleId: filters.ruleId.trim() || undefined,
     clientIp: filters.clientIp.trim() || undefined,
+    host: filters.host.trim() || undefined,
     keyword: filters.keyword.trim() || undefined,
     startTime: formatRangeTime(start),
     endTime: formatRangeTime(end),
@@ -208,6 +217,54 @@ function handleFilterChange() {
   void refetchList();
 }
 
+function resetFilters() {
+  filters.action = 'all';
+  filters.ruleId = '';
+  filters.clientIp = '';
+  filters.host = '';
+  filters.keyword = '';
+  filters.timeRange = undefined;
+  pagination.current = 1;
+  void refetchList();
+}
+
+/** 从 Top 榜条目名称中提取可筛选值，空值或占位文案返回空串 */
+function extractTopFilterValue(kind: TopBoardKind, rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return '';
+  if (kind === 'rule') {
+    const ruleId = trimmed.split(/\s+/)[0] || '';
+    return ruleId === '无规则' ? '' : ruleId;
+  }
+  return trimmed === '未知' ? '' : trimmed;
+}
+
+function isTopItemActive(kind: TopBoardKind, rawName: string): boolean {
+  const value = extractTopFilterValue(kind, rawName);
+  if (!value) return false;
+  if (kind === 'rule') return filters.ruleId.trim() === value;
+  if (kind === 'ip') return filters.clientIp.trim() === value;
+  return filters.host.trim() === value;
+}
+
+function topItemTitle(kind: TopBoardKind, rawName: string): string {
+  const value = extractTopFilterValue(kind, rawName);
+  return value ? `${rawName}（点击按「${value}」筛选）` : rawName;
+}
+
+function handleTopItemClick(kind: TopBoardKind, item: CaddyWafEventApi.WafEventCountItem) {
+  const value = extractTopFilterValue(kind, item.name);
+  if (!value) return;
+  if (kind === 'rule') {
+    filters.ruleId = value;
+  } else if (kind === 'ip') {
+    filters.clientIp = value;
+  } else {
+    filters.host = value;
+  }
+  handleFilterChange();
+}
+
 function handleTableChange(pag: { current?: number; pageSize?: number }) {
   if (pag.current) pagination.current = pag.current;
   if (pag.pageSize) pagination.pageSize = pag.pageSize;
@@ -225,7 +282,7 @@ function handleIntervalChange(key: string) {
   localStorage.setItem('logflux:security.interval', key);
 }
 
-const columns = [
+const columns: TableColumnsType = [
   { title: '时间', dataIndex: 'eventTime', key: 'eventTime', width: 170 },
   { title: '动作', dataIndex: 'interrupted', key: 'interrupted', width: 84 },
   { title: '规则', dataIndex: 'ruleId', key: 'ruleId', width: 110 },
@@ -235,6 +292,7 @@ const columns = [
   { title: '位置', key: 'location', width: 150, ellipsis: true },
   { title: '站点', dataIndex: 'host', key: 'host', width: 160, ellipsis: true },
   { title: '状态', dataIndex: 'status', key: 'status', width: 80 },
+  { title: '操作', key: 'actions', width: 120, fixed: 'right' },
 ];
 
 function formatLocation(record: CaddyWafEventApi.WafEvent) {
@@ -248,16 +306,92 @@ function asEvent(record: unknown): CaddyWafEventApi.WafEvent {
   return record as CaddyWafEventApi.WafEvent;
 }
 
-const refreshTimer = ref<ReturnType<typeof setInterval> | null>(null);
-refreshTimer.value = setInterval(() => {
+// ---------- 原始审计 Drawer ----------
+
+const rawAuditDrawerVisible = ref(false);
+const activeAuditEvent = ref<CaddyWafEventApi.WafEvent | null>(null);
+
+const rawAuditDisplay = computed(() => {
+  const raw = activeAuditEvent.value?.rawJson?.trim() ?? '';
+  if (!raw) {
+    return { empty: true, parseError: false, formatted: '' };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      empty: false,
+      parseError: false,
+      formatted: JSON.stringify(parsed, null, 2),
+    };
+  } catch {
+    // 非标准 JSON 时按原文展示，保留原始排查上下文
+    return { empty: false, parseError: true, formatted: raw };
+  }
+});
+
+function openRawAuditDrawer(record: CaddyWafEventApi.WafEvent) {
+  activeAuditEvent.value = record;
+  rawAuditDrawerVisible.value = true;
+}
+
+function fallbackCopyText(content: string): boolean {
+  const textarea = document.createElement('textarea');
+  textarea.value = content;
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  const success = document.execCommand('copy');
+  document.body.removeChild(textarea);
+  return success;
+}
+
+async function copyRawAudit() {
+  const text = rawAuditDisplay.value.formatted;
+  if (!text) {
+    message.warning('暂无可复制的原始审计内容');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success('原始审计已复制');
+  } catch {
+    if (fallbackCopyText(text)) {
+      message.success('原始审计已复制');
+      return;
+    }
+    message.error('复制失败，请手动选中复制');
+  }
+}
+
+function refreshAll() {
   void refetchStats();
   void refetchList();
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    refreshAll();
+  }
+}
+
+const refreshTimer = ref<ReturnType<typeof setInterval> | null>(null);
+refreshTimer.value = setInterval(() => {
+  // 仅在标签页处于前台可见时轮询，避免后台空耗请求
+  if (document.visibilityState === 'visible') {
+    refreshAll();
+  }
 }, 30_000);
+
+document.addEventListener('visibilitychange', handleVisibilityChange);
 
 onUnmounted(() => {
   if (refreshTimer.value) {
     clearInterval(refreshTimer.value);
+    refreshTimer.value = null;
   }
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
 });
 </script>
 
@@ -321,8 +455,21 @@ onUnmounted(() => {
         <Col v-for="board in topBoards" :key="board.title" class="security-col" :xs="24" :md="8">
           <Card variant="borderless" class="h-full rounded-2xl shadow-sm" :title="board.title">
             <div class="top-list">
-              <div v-for="item in board.items" :key="item.name" class="top-row">
-                <span class="top-name" :title="item.name">{{ item.name }}</span>
+              <div
+                v-for="item in board.items"
+                :key="item.name"
+                class="top-row"
+                :class="{
+                  'top-row-clickable': Boolean(extractTopFilterValue(board.kind, item.name)),
+                  'top-row-active': isTopItemActive(board.kind, item.name),
+                }"
+                :role="extractTopFilterValue(board.kind, item.name) ? 'button' : undefined"
+                :tabindex="extractTopFilterValue(board.kind, item.name) ? 0 : undefined"
+                :title="topItemTitle(board.kind, item.name)"
+                @click="handleTopItemClick(board.kind, item)"
+                @keydown.enter="handleTopItemClick(board.kind, item)"
+              >
+                <span class="top-name">{{ item.name }}</span>
                 <span class="top-count">{{ item.count }}</span>
               </div>
               <div v-if="board.items.length === 0" class="top-empty">暂无数据</div>
@@ -358,6 +505,13 @@ onUnmounted(() => {
             @press-enter="handleFilterChange"
           />
           <Input
+            v-model:value="filters.host"
+            allow-clear
+            placeholder="防护站点，如 example.com"
+            style="width: 180px"
+            @press-enter="handleFilterChange"
+          />
+          <Input
             v-model:value="filters.keyword"
             allow-clear
             placeholder="URI / 规则消息关键字"
@@ -369,6 +523,7 @@ onUnmounted(() => {
             show-time
             @change="handleFilterChange"
           />
+          <Button @click="resetFilters">重置筛选</Button>
         </div>
 
         <Table
@@ -376,7 +531,7 @@ onUnmounted(() => {
           :data-source="events"
           :loading="loading"
           :pagination="pagination"
-          :scroll="{ x: 1200 }"
+          :scroll="{ x: 1320 }"
           row-key="id"
           size="small"
           @change="handleTableChange"
@@ -409,6 +564,15 @@ onUnmounted(() => {
                 {{ asEvent(record).status || '-' }}
               </Typography.Text>
             </template>
+            <template v-else-if="column.key === 'actions'">
+              <Button
+                type="link"
+                size="small"
+                @click="openRawAuditDrawer(asEvent(record))"
+              >
+                查看原始审计
+              </Button>
+            </template>
           </template>
           <template #expandedRowRender="{ record }">
             <div class="detail-grid">
@@ -426,6 +590,56 @@ onUnmounted(() => {
         </Table>
       </Card>
     </Space>
+
+    <Drawer
+      v-model:open="rawAuditDrawerVisible"
+      title="原始审计日志"
+      :size="720"
+    >
+      <template #extra>
+        <Button
+          type="primary"
+          size="small"
+          :disabled="rawAuditDisplay.empty"
+          @click="copyRawAudit"
+        >
+          一键复制
+        </Button>
+      </template>
+
+      <Descriptions
+        v-if="activeAuditEvent"
+        bordered
+        size="small"
+        :column="2"
+        class="mb-4"
+      >
+        <DescriptionsItem label="时间">{{ activeAuditEvent.eventTime || '-' }}</DescriptionsItem>
+        <DescriptionsItem label="站点">{{ activeAuditEvent.host || '-' }}</DescriptionsItem>
+        <DescriptionsItem label="来源 IP">{{ activeAuditEvent.clientIp || '-' }}</DescriptionsItem>
+        <DescriptionsItem label="规则 ID">{{ activeAuditEvent.ruleId || '-' }}</DescriptionsItem>
+        <DescriptionsItem label="事务 ID" :span="2">
+          {{ activeAuditEvent.transactionId || '-' }}
+        </DescriptionsItem>
+      </Descriptions>
+
+      <Alert
+        v-if="rawAuditDisplay.empty"
+        type="info"
+        show-icon
+        message="该事件暂无原始审计 JSON 数据"
+      />
+      <template v-else>
+        <Alert
+          v-if="rawAuditDisplay.parseError"
+          type="warning"
+          show-icon
+          class="mb-3"
+          message="原始审计日志非标准 JSON，以下按原文展示"
+        />
+        <pre class="raw-json-pre">{{ rawAuditDisplay.formatted }}</pre>
+      </template>
+    </Drawer>
   </div>
 </template>
 
@@ -445,7 +659,7 @@ onUnmounted(() => {
 .top-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
   min-height: 220px;
 }
 
@@ -454,6 +668,30 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.top-row-clickable {
+  cursor: pointer;
+}
+
+.top-row-clickable:hover {
+  background-color: hsl(var(--foreground) / 6%);
+}
+
+.top-row-clickable:hover .top-name {
+  color: hsl(var(--foreground));
+}
+
+.top-row-active {
+  background-color: hsl(var(--primary) / 10%);
+}
+
+.top-row-active .top-name {
+  color: hsl(var(--primary));
+  font-weight: 500;
 }
 
 .top-name {
@@ -489,5 +727,19 @@ onUnmounted(() => {
 
 .detail-label {
   color: hsl(var(--foreground) / 50%);
+}
+
+.raw-json-pre {
+  margin: 0;
+  padding: 12px;
+  max-height: 65vh;
+  overflow: auto;
+  border-radius: 8px;
+  background-color: hsl(var(--foreground) / 5%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 </style>

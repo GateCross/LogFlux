@@ -21,6 +21,8 @@ export namespace CaddyWafEventApi {
     method: string;
     uri: string;
     userAgent: string;
+    /** 原始审计日志 JSON，列表接口按需透传 */
+    rawJson?: string;
   }
 
   export interface WafEventListParams {
