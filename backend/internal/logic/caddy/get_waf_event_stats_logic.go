@@ -15,6 +15,7 @@ import (
 	wafmodel "logflux/model/waf"
 
 	"github.com/zeromicro/go-zero/core/logx"
+	"golang.org/x/sync/errgroup"
 )
 
 // WAF 统计的默认时间窗口与分桶边界
@@ -49,34 +50,69 @@ func (l *GetWafEventStatsLogic) GetWafEventStats(req *types.WafEventStatsReq) (r
 	topN := clampTopN(req.TopN)
 
 	model := l.svcCtx.WafEventModel
-	total, blocked, err := model.Count(l.ctx, start, end)
-	if err != nil {
-		l.Logger.Errorf("统计 WAF 事件失败: %v", err)
-		return nil, xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 WAF 事件失败", err)
-	}
-	uniqueIPs, err := model.CountUniqueIP(l.ctx, start, end)
-	if err != nil {
-		return nil, xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计攻击源 IP 失败", err)
-	}
-	trendRows, err := model.TrendRows(l.ctx, start, end, intervalSec)
-	if err != nil {
-		return nil, xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 WAF 趋势失败", err)
-	}
-	topRuleRows, err := model.TopRules(l.ctx, start, end, topN)
-	if err != nil {
-		return nil, xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 Top 攻击规则失败", err)
-	}
-	topIPRows, err := model.TopIPs(l.ctx, start, end, topN)
-	if err != nil {
-		return nil, xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 Top 攻击 IP 失败", err)
-	}
-	topHostRows, err := model.TopHosts(l.ctx, start, end, topN)
-	if err != nil {
-		return nil, xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 Top 防护站点失败", err)
-	}
-	countryRows, err := model.CountryRows(l.ctx, start, end, topN)
-	if err != nil {
-		return nil, xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计攻击源分布失败", err)
+	var (
+		total, blocked, uniqueIPs int64
+		trendRows                 []wafmodel.WafEventTrendRow
+		topRuleRows               []wafmodel.WafEventCountRow
+		topIPRows                 []wafmodel.WafEventCountRow
+		topHostRows               []wafmodel.WafEventCountRow
+		countryRows               []wafmodel.WafEventGeoRow
+	)
+
+	// 并发执行各维度统计查询，任一失败立即取消其余查询并返回首个错误
+	g, gCtx := errgroup.WithContext(l.ctx)
+	g.Go(func() error {
+		var qErr error
+		total, blocked, uniqueIPs, qErr = model.Summary(gCtx, start, end)
+		if qErr != nil {
+			l.Logger.Errorf("统计 WAF 事件失败: %v", qErr)
+			return xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 WAF 事件失败", qErr)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var qErr error
+		trendRows, qErr = model.TrendRows(gCtx, start, end, intervalSec)
+		if qErr != nil {
+			return xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 WAF 趋势失败", qErr)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var qErr error
+		topRuleRows, qErr = model.TopRules(gCtx, start, end, topN)
+		if qErr != nil {
+			return xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 Top 攻击规则失败", qErr)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var qErr error
+		topIPRows, qErr = model.TopIPs(gCtx, start, end, topN)
+		if qErr != nil {
+			return xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 Top 攻击 IP 失败", qErr)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var qErr error
+		topHostRows, qErr = model.TopHosts(gCtx, start, end, topN)
+		if qErr != nil {
+			return xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计 Top 防护站点失败", qErr)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var qErr error
+		countryRows, qErr = model.CountryRows(gCtx, start, end, topN)
+		if qErr != nil {
+			return xerr.NewCodeErrorWithCause(xerr.ServerCommonError, "统计攻击源分布失败", qErr)
+		}
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 
 	return &types.WafEventStatsResp{

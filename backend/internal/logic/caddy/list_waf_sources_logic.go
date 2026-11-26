@@ -95,10 +95,11 @@ func (l *ListWafSourcesLogic) ListWafSources(req *types.WafSourceListReq) (resp 
 			AutoCheck:    source.AutoCheck,
 			AutoDownload: source.AutoDownload,
 			AutoActivate: source.AutoActivate,
-			LastRelease:  source.LastRelease,
-			LastError:    source.LastError,
-			CreatedAt:    formatTime(source.CreatedAt),
-			UpdatedAt:    formatTime(source.UpdatedAt),
+			LastRelease:   source.LastRelease,
+			LastError:     source.LastError,
+			LastCheckedAt: formatNullableTime(source.LastCheckedAt),
+			CreatedAt:     formatTime(source.CreatedAt),
+			UpdatedAt:     formatTime(source.UpdatedAt),
 		})
 	}
 

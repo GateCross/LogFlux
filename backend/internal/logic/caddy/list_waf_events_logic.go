@@ -76,6 +76,7 @@ func (l *ListWafEventsLogic) ListWafEvents(req *types.WafEventListReq) (resp *ty
 			Method:        event.Method,
 			Uri:           event.Uri,
 			UserAgent:     event.UserAgent,
+			RawJson:       event.RawJSON,
 		})
 	}
 	return &types.WafEventListResp{List: items, Total: total}, nil

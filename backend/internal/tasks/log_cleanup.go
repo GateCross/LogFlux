@@ -8,6 +8,7 @@ import (
 	"logflux/internal/notification"
 	notificationmodel "logflux/model/notification"
 	systemmodel "logflux/model/system"
+	wafmodel "logflux/model/waf"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"gorm.io/gorm"
@@ -83,7 +84,12 @@ func (t *LogCleanupTask) runOnce() {
 		return
 	}
 
-	// 清理过期的通知日志 (保留 30 天)
+	wafEventsDeleted, err := t.deleteExpiredWafEvents(cutoff)
+	if err != nil {
+		logx.Errorf("清理过期 WAF 事件失败: %v", err)
+	}
+
+	// 清理过期的通知日志与 WAF 更新任务（固定保留 30 天）
 	retentionDate := time.Now().AddDate(0, 0, -30)
 	if err := t.db.Where("created_at < ?", retentionDate).Delete(&notificationmodel.NotificationLog{}).Error; err != nil {
 		logx.Errorf("清理旧通知日志失败: %v", err)
@@ -91,9 +97,18 @@ func (t *LogCleanupTask) runOnce() {
 		logx.Infof("已清理早于 %s 的通知日志", retentionDate.Format("2006-01-02"))
 	}
 
+	var wafJobsDeleted int64
+	jobResult := t.db.Where("created_at < ?", retentionDate).Delete(&wafmodel.WafUpdateJob{})
+	if jobResult.Error != nil {
+		logx.Errorf("清理旧 WAF 更新任务失败: %v", jobResult.Error)
+	} else {
+		wafJobsDeleted = jobResult.RowsAffected
+		logx.Infof("已清理 %d 条早于 %s 的 WAF 更新任务", wafJobsDeleted, retentionDate.Format("2006-01-02"))
+	}
+
 	duration := time.Since(startTime)
-	msg := fmt.Sprintf("日志清理完成: 已删除 %d 条早于 %s 的日志（保留 %d 天），耗时 %v",
-		deleted, cutoff.Format("2006-01-02"), retention.Days, duration)
+	msg := fmt.Sprintf("日志清理完成: 已删除 %d 条早于 %s 的站点日志、%d 条 WAF 事件（保留 %d 天），以及 %d 条早于 %s 的 WAF 更新任务，耗时 %v",
+		deleted, cutoff.Format("2006-01-02"), wafEventsDeleted, retention.Days, wafJobsDeleted, retentionDate.Format("2006-01-02"), duration)
 	logx.Info(msg)
 
 	if t.notificationMgr != nil {
@@ -106,15 +121,25 @@ func (t *LogCleanupTask) runOnce() {
 	}
 }
 
-// 分批删除早于 cutoff 的日志，返回删除总数。
-// PostgreSQL 的 DELETE 不接受 LIMIT，用主键子查询限定每批行数。
+// 分批删除早于截止时间的站点访问日志，返回删除总数。
 func (t *LogCleanupTask) deleteExpiredLogs(cutoff time.Time) (int, error) {
+	return t.deleteByCutoffBatches("caddy_logs", "log_time", cutoff, "日志")
+}
+
+// 分批删除早于截止时间的 WAF 安全事件，返回删除总数。
+func (t *LogCleanupTask) deleteExpiredWafEvents(cutoff time.Time) (int, error) {
+	return t.deleteByCutoffBatches("waf_events", "event_time", cutoff, "WAF 事件")
+}
+
+// 按时间列分批删除过期记录；PostgreSQL 的 DELETE 不接受 LIMIT，用主键子查询限定每批行数。
+func (t *LogCleanupTask) deleteByCutoffBatches(table, timeCol string, cutoff time.Time, label string) (int, error) {
+	query := fmt.Sprintf(
+		"DELETE FROM %s WHERE id IN (SELECT id FROM %s WHERE %s < ? LIMIT ?)",
+		table, table, timeCol,
+	)
 	total := 0
 	for batch := 1; ; batch++ {
-		result := t.db.Exec(
-			"DELETE FROM caddy_logs WHERE id IN (SELECT id FROM caddy_logs WHERE log_time < ? LIMIT ?)",
-			cutoff, logCleanupBatchSize,
-		)
+		result := t.db.Exec(query, cutoff, logCleanupBatchSize)
 		if result.Error != nil {
 			return total, result.Error
 		}
@@ -123,7 +148,7 @@ func (t *LogCleanupTask) deleteExpiredLogs(cutoff time.Time) (int, error) {
 		}
 		total += int(result.RowsAffected)
 		if batch >= logCleanupMaxBatches {
-			logx.Errorf("日志清理单轮达到 %d 批上限，剩余过期日志留待下一轮", logCleanupMaxBatches)
+			logx.Errorf("%s清理单轮达到 %d 批上限，剩余过期数据留待下一轮", label, logCleanupMaxBatches)
 			return total, nil
 		}
 	}

@@ -15,13 +15,13 @@ import (
 type WafEvent struct {
 	ID        uint      `gorm:"primarykey"`
 	CreatedAt time.Time `gorm:"index"`
-	EventTime time.Time `gorm:"index:idx_waf_event_time;not null"`
+	EventTime time.Time `gorm:"index:idx_waf_event_time;index:idx_waf_event_time_interrupted,priority:1;index:idx_waf_event_host_interrupted_time,priority:3;not null"`
 
 	TransactionID string `gorm:"column:transaction_id;size:64;not null;uniqueIndex:uk_waf_event_tx_rule,priority:1"`
 	RuleID        string `gorm:"size:32;not null;default:'';uniqueIndex:uk_waf_event_tx_rule,priority:2;index"`
 	RuleMsg       string `gorm:"size:512"`
 	Severity      string `gorm:"size:16;index"`
-	Interrupted   bool   `gorm:"not null;default:false;index"`
+	Interrupted   bool   `gorm:"not null;default:false;index;index:idx_waf_event_time_interrupted,priority:2;index:idx_waf_event_host_interrupted_time,priority:2"`
 	Status        int    `gorm:"not null;default:0"`
 
 	ClientIP string `gorm:"size:64;index"`
@@ -29,7 +29,7 @@ type WafEvent struct {
 	Province string `gorm:"size:100"`
 	City     string `gorm:"size:100"`
 
-	Host      string `gorm:"size:255;index"`
+	Host      string `gorm:"size:255;index;index:idx_waf_event_host_interrupted_time,priority:1"`
 	Method    string `gorm:"size:10"`
 	Uri       string `gorm:"type:text"`
 	UserAgent string `gorm:"type:text"`
@@ -87,6 +87,8 @@ type WafEventGeoRow struct {
 type WafEventModel interface {
 	SaveIgnoreConflict(ctx context.Context, events []*WafEvent) error
 	List(ctx context.Context, query WafEventQuery) ([]WafEvent, int64, error)
+	// 单次扫描聚合时间窗内的事件总数、拦截数与去重攻击源 IP 数
+	Summary(ctx context.Context, start, end time.Time) (total, blocked, uniqueIPs int64, err error)
 	Count(ctx context.Context, start, end time.Time) (total int64, blocked int64, err error)
 	// 在时间窗内按 host 批量统计拦截计数（interrupted=true，与 Count 的 blocked 判定一致）。
 	// hosts 为空时返回空切片；结果仅含有匹配行的 host。
@@ -173,6 +175,27 @@ func (m *defaultWafEventModel) List(ctx context.Context, query WafEventQuery) ([
 		return nil, 0, err
 	}
 	return events, total, nil
+}
+
+// 用单条 SQL 聚合事件总数、拦截数与非空去重源 IP 数，替代分两次扫描表的计数查询。
+func (m *defaultWafEventModel) Summary(ctx context.Context, start, end time.Time) (int64, int64, int64, error) {
+	var row struct {
+		Total     int64 `gorm:"column:total"`
+		Blocked   int64 `gorm:"column:blocked"`
+		UniqueIPs int64 `gorm:"column:unique_ips"`
+	}
+	err := m.conn(ctx).Raw(
+		`SELECT COUNT(*) AS total,
+		        COALESCE(SUM(CASE WHEN interrupted THEN 1 ELSE 0 END), 0) AS blocked,
+		        COUNT(DISTINCT NULLIF(client_ip, '')) AS unique_ips
+		 FROM waf_events
+		 WHERE event_time BETWEEN ? AND ?`,
+		start, end,
+	).Scan(&row).Error
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return row.Total, row.Blocked, row.UniqueIPs, nil
 }
 
 func (m *defaultWafEventModel) Count(ctx context.Context, start, end time.Time) (int64, int64, error) {
