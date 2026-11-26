@@ -25,6 +25,7 @@ type SimpleWafAudit = CaddySimpleWafApi.SimpleWafAudit;
 
 export type WafFormState = {
   audit: SimpleWafAudit;
+  customDirectives: string;
   enabled: boolean;
   mode: SimpleWafMode;
   requestBodyAccess: boolean;
@@ -40,6 +41,7 @@ export type WafLoadState = 'error' | 'idle' | 'loading' | 'ready';
 export function createDefaultWafForm(): WafFormState {
   return {
     audit: 'relevantonly',
+    customDirectives: '',
     enabled: false,
     mode: 'detectiononly',
     requestBodyAccess: true,
@@ -210,6 +212,7 @@ export function useSimpleWaf(options: UseSimpleWafOptions) {
   function formFromConfig(data: CaddySimpleWafApi.SimpleWafConfig): WafFormState {
     return {
       audit: (data.audit || 'relevantonly') as SimpleWafAudit,
+      customDirectives: typeof data.customDirectives === 'string' ? data.customDirectives : '',
       enabled: Boolean(data.enabled),
       mode:
         data.mode === 'off'
@@ -246,6 +249,7 @@ export function useSimpleWaf(options: UseSimpleWafOptions) {
     return {
       audit: wafForm.audit,
       baseHash: baseHash?.value || undefined,
+      customDirectives: wafForm.customDirectives,
       enabled,
       mode: enabled ? wafForm.mode : 'off',
       requestBodyAccess: wafForm.requestBodyAccess,
@@ -318,6 +322,10 @@ export function useSimpleWaf(options: UseSimpleWafOptions) {
     if (noFiles > limit) {
       return '无文件请求体上限不能大于请求体总上限';
     }
+    // 后端直接拼入 Caddyfile 指令块，反引号会破坏指令块语法边界
+    if (wafForm.customDirectives.includes('`')) {
+      return '自定义排除指令不能包含反引号（`）';
+    }
     return null;
   }
 
@@ -387,6 +395,11 @@ export function useSimpleWaf(options: UseSimpleWafOptions) {
 
   function applyWafConfig() {
     if (wafActionsDisabled.value) return;
+    const invalid = validateWafForm();
+    if (invalid) {
+      message.error(invalid);
+      return;
+    }
     Modal.confirm({
       title: '确认应用到 Caddy',
       content: describeApplyImpact(),

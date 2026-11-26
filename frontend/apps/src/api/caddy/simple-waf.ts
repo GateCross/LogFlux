@@ -37,6 +37,7 @@ export namespace CaddySimpleWafApi {
     caddyVersion?: string;
     actions?: string[];
     directives?: string;
+    customDirectives?: string;
     config?: string;
     message?: string;
     rulesInfo?: CrsRuleSummary;
@@ -44,6 +45,7 @@ export namespace CaddySimpleWafApi {
 
   export interface SimpleWafConfigPayload {
     audit: SimpleWafAudit;
+    customDirectives?: string;
     enabled: boolean;
     mode: SimpleWafMode;
     requestBodyAccess: boolean;

@@ -6,6 +6,8 @@ import {
   Button,
   Card,
   Col,
+  Collapse,
+  CollapsePanel,
   Descriptions,
   DescriptionsItem,
   Drawer,
@@ -114,7 +116,7 @@ const previewChangeCount = computed(
 );
 
 function goToWafLogs() {
-  router.push('/logs/access?onlyWaf=true');
+  router.push('/logs/security');
 }
 
 /** WAF 来源管理已并入全局设置页，跳转过去同步规则 */
@@ -306,6 +308,22 @@ const ruleColumns = [
                   </span>
                 </div>
               </FormItem>
+            </Col>
+            <Col :xs="24">
+              <Collapse :default-active-key="[]" class="mb-3">
+                <CollapsePanel key="custom-directives" header="自定义排除指令（高级，选填）">
+                  <Input.TextArea
+                    v-model:value="props.wafForm.customDirectives"
+                    :disabled="props.wafActionsDisabled || !props.wafForm.enabled"
+                    :auto-size="{ minRows: 4, maxRows: 10 }"
+                    class="code-textarea"
+                    placeholder="SecRuleRemoveById 942100"
+                  />
+                  <div class="hint-text mt-2">
+                    应用策略时自动保留，不会被覆盖。支持逐行填写 SecRule / SecRuleRemoveById 等 Coraza 指令，禁止包含反引号（`）。
+                  </div>
+                </CollapsePanel>
+              </Collapse>
             </Col>
           </Row>
           <Space>

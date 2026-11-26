@@ -20,6 +20,7 @@ export namespace CaddyWafSourceApi {
     autoCheck?: boolean;
     autoDownload?: boolean;
     autoActivate?: boolean;
+    lastCheckedAt?: string;
     lastRelease?: string;
     lastError?: string;
     createdAt?: string;
@@ -35,7 +36,15 @@ export namespace CaddyWafSourceApi {
     kind?: string;
     mode?: string;
     type?: string;
+    checksumUrl?: string;
+    proxyUrl?: string;
+    authType?: string;
+    authSecret?: string;
+    schedule?: string;
     enabled?: boolean;
+    autoCheck?: boolean;
+    autoDownload?: boolean;
+    autoActivate?: boolean;
   }
 
   export interface WafSourceListResult {
@@ -71,12 +80,21 @@ export async function getWafSourceListApi(config?: RequestClientConfig) {
 export async function createWafSourceApi(
   data: CaddyWafSourceApi.WafSourceWrite,
 ) {
+  const authSecret = data.authSecret?.trim();
   return requestClient.post<void>('/caddy/waf/source', {
     name: data.name,
     url: data.url,
     kind: data.kind ?? data.type ?? 'crs',
     mode: data.mode ?? 'remote',
+    checksumUrl: data.checksumUrl,
+    proxyUrl: data.proxyUrl,
+    authType: data.authType ?? 'none',
+    ...(authSecret ? { authSecret } : {}),
+    schedule: data.schedule,
     enabled: data.enabled,
+    autoCheck: data.autoCheck,
+    autoDownload: data.autoDownload,
+    autoActivate: data.autoActivate,
   });
 }
 
@@ -87,12 +105,22 @@ export async function updateWafSourceApi(
   id: number,
   data: CaddyWafSourceApi.WafSourceWrite,
 ) {
+  // 密钥留空时不传该字段，避免覆盖后端已保存的认证密钥
+  const authSecret = data.authSecret?.trim();
   return requestClient.put<void>(`/caddy/waf/source/${id}`, {
     name: data.name,
     url: data.url,
     kind: data.kind ?? data.type,
     mode: data.mode,
+    checksumUrl: data.checksumUrl,
+    proxyUrl: data.proxyUrl,
+    authType: data.authType,
+    ...(authSecret ? { authSecret } : {}),
+    schedule: data.schedule,
     enabled: data.enabled,
+    autoCheck: data.autoCheck,
+    autoDownload: data.autoDownload,
+    autoActivate: data.autoActivate,
   });
 }
 

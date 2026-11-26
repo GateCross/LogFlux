@@ -42,8 +42,11 @@ vi.mock('#/utils/api-error-message', () => ({
   apiErrorMessage: (_error: unknown, fallback: string) => fallback,
 }));
 
+const mockMessageError = vi.fn();
+const mockModalConfirm = vi.fn();
 vi.mock('antdv-next', () => ({
-  message: { error: vi.fn(), success: vi.fn() },
+  message: { error: (...args: unknown[]) => mockMessageError(...args), success: vi.fn() },
+  Modal: { confirm: (...args: unknown[]) => mockModalConfirm(...args) },
 }));
 
 function serverConfig(suffix = '1', overrides: Record<string, unknown> = {}) {
@@ -250,12 +253,52 @@ describe('useSimpleWaf state machine', () => {
     });
   });
 
-  it('apply payload: 携带 baseHash 用于乐观并发', async () => {
-    fetchQuery.mockResolvedValue(serverConfig('1'));
+  it('apply payload: 携带 baseHash 与 customDirectives 用于乐观并发及自定义排除指令', async () => {
+    fetchQuery.mockResolvedValue(
+      serverConfig('1', { customDirectives: 'SecRuleRemoveById 942100' }),
+    );
     const baseHash = ref('abc123');
     const waf = useSimpleWaf({ baseHash });
     await waf.fetchWafConfig();
 
+    expect(waf.wafForm.customDirectives).toBe('SecRuleRemoveById 942100');
     expect(waf.buildWafPayload().baseHash).toBe('abc123');
+    expect(waf.buildWafPayload().customDirectives).toBe('SecRuleRemoveById 942100');
+  });
+
+  it('customDirectives: 改动后置脏，改回原值后恢复干净', async () => {
+    fetchQuery.mockResolvedValue(
+      serverConfig('1', { customDirectives: 'SecRuleRemoveById 942100' }),
+    );
+    const waf = createWaf();
+    await waf.fetchWafConfig();
+    expect(waf.wafDirty.value).toBe(false);
+
+    waf.wafForm.customDirectives = 'SecRuleRemoveById 942100\nSecRuleRemoveById 920350';
+    expect(waf.wafDirty.value).toBe(true);
+
+    waf.wafForm.customDirectives = 'SecRuleRemoveById 942100';
+    expect(waf.wafDirty.value).toBe(false);
+  });
+
+  it('customDirectives: 禁止包含反引号，并在 save/preview/apply 时拦截', async () => {
+    fetchQuery.mockResolvedValue(serverConfig('1'));
+    const waf = createWaf();
+    await waf.fetchWafConfig();
+    mockMessageError.mockClear();
+    mockModalConfirm.mockClear();
+
+    waf.wafForm.customDirectives = 'SecRuleRemoveById 942100';
+    expect(waf.validateWafForm()).toBeNull();
+
+    waf.wafForm.customDirectives = 'SecRule ARGS "`bad`" "id:1001"';
+    expect(waf.validateWafForm()).toContain('反引号');
+
+    await waf.saveWafConfig();
+    await waf.previewWafConfig();
+    waf.applyWafConfig();
+
+    expect(mockMessageError).toHaveBeenCalledTimes(3);
+    expect(mockModalConfirm).not.toHaveBeenCalled();
   });
 });
