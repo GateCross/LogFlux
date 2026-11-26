@@ -12,6 +12,7 @@ import (
 const (
 	CurrentLinkName  = "current"
 	LastGoodLinkName = "last_good"
+	ActiveLinkName   = "active"
 	linkTargetSuffix = ".linktarget"
 )
 
@@ -19,6 +20,7 @@ type Store struct {
 	BaseDir     string
 	PackagesDir string
 	ReleasesDir string
+	LayoutsDir  string
 }
 
 func NewStore(baseDir string) *Store {
@@ -31,11 +33,12 @@ func NewStore(baseDir string) *Store {
 		BaseDir:     baseDir,
 		PackagesDir: filepath.Join(baseDir, "packages"),
 		ReleasesDir: filepath.Join(baseDir, "releases"),
+		LayoutsDir:  filepath.Join(baseDir, "layouts"),
 	}
 }
 
 func (store *Store) EnsureDirs() error {
-	directories := []string{store.BaseDir, store.PackagesDir, store.ReleasesDir}
+	directories := []string{store.BaseDir, store.PackagesDir, store.ReleasesDir, store.LayoutsDir}
 	for _, directory := range directories {
 		if err := os.MkdirAll(directory, 0o755); err != nil {
 			return fmt.Errorf("创建目录失败: %s, %w", directory, err)
@@ -47,6 +50,20 @@ func (store *Store) EnsureDirs() error {
 func (store *Store) ReleaseDir(version string) string {
 	version = sanitizeVersion(version)
 	return filepath.Join(store.ReleasesDir, version)
+}
+
+// 返回指定版本隔离布局目录，用于先离线构建布局再原子切换激活指针。
+func (store *Store) LayoutDir(version string) string {
+	layoutsDir := strings.TrimSpace(store.LayoutsDir)
+	if layoutsDir == "" {
+		layoutsDir = filepath.Join(store.BaseDir, "layouts")
+	}
+	return filepath.Join(layoutsDir, sanitizeLayoutName(version))
+}
+
+// 返回当前生效布局路径。
+func (store *Store) ActiveLinkPath() string {
+	return filepath.Join(store.BaseDir, ActiveLinkName)
 }
 
 func (store *Store) PackagePath(filename string) string {
@@ -125,7 +142,15 @@ func sanitizeVersion(version string) string {
 	}
 
 	replacer := strings.NewReplacer("/", "_", "\\", "_", "..", "_", " ", "_")
-	return replacer.Replace(version)
+	sanitized := replacer.Replace(version)
+	if sanitized == "." {
+		return "unknown"
+	}
+	return sanitized
+}
+
+func sanitizeLayoutName(version string) string {
+	return sanitizeVersion(version)
 }
 
 func shouldUseLinkMetadataFallback(err error) bool {

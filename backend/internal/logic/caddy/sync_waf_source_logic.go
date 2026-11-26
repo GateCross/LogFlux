@@ -2,10 +2,14 @@ package caddy
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	wafmodel "logflux/model/waf"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,10 +20,15 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
+const maxWafChecksumTextBytes int64 = 1024 * 1024
+
+var sha256HexPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
 type SyncWafSourceLogic struct {
 	logx.Logger
-	ctx    context.Context
-	svcCtx *svc.ServiceContext
+	ctx         context.Context
+	svcCtx      *svc.ServiceContext
+	testRootCAs *x509.CertPool
 }
 
 func NewSyncWafSourceLogic(ctx context.Context, svcCtx *svc.ServiceContext) *SyncWafSourceLogic {
@@ -104,24 +113,22 @@ func (l *SyncWafSourceLogic) SyncWafSource(req *types.WafSourceSyncReq) (resp *t
 		}
 	}()
 
-	fetchResult, err := waf.FetchPackage(downloadURL, tempPath, waf.FetchOptions{
+	fetchOptions := waf.FetchOptions{
 		AllowedDomains: helper.svcCtx.Config.Waf.AllowedDomains,
 		AuthType:       source.AuthType,
 		AuthSecret:     source.AuthSecret,
 		ProxyURL:       source.ProxyURL,
 		TimeoutSec:     fetchTimeoutSec,
 		MaxBytes:       helper.svcCtx.Config.Waf.MaxPackageBytes,
-	})
+		RootCAs:        l.testRootCAs,
+	}
+
+	fetchResult, err := waf.FetchPackage(downloadURL, tempPath, fetchOptions)
 	if err != nil && strings.TrimSpace(source.ProxyURL) != "" {
 		l.Logger.Errorf("代理下载失败，改用直连: source=%s proxy=%s err=%v", source.Name, source.ProxyURL, err)
-		fetchResult, err = waf.FetchPackage(downloadURL, tempPath, waf.FetchOptions{
-			AllowedDomains: helper.svcCtx.Config.Waf.AllowedDomains,
-			AuthType:       source.AuthType,
-			AuthSecret:     source.AuthSecret,
-			ProxyURL:       "",
-			TimeoutSec:     fetchTimeoutSec,
-			MaxBytes:       helper.svcCtx.Config.Waf.MaxPackageBytes,
-		})
+		directOptions := fetchOptions
+		directOptions.ProxyURL = ""
+		fetchResult, err = waf.FetchPackage(downloadURL, tempPath, directOptions)
 	}
 	if err != nil {
 		normalizedErr := normalizeWafSyncFetchError(err, strings.TrimSpace(source.ProxyURL) != "")
@@ -131,9 +138,17 @@ func (l *SyncWafSourceLogic) SyncWafSource(req *types.WafSourceSyncReq) (resp *t
 		return nil, normalizedErr
 	}
 
+	expectedSHA256, err := l.resolveExpectedSHA256(&source, downloadURL, fetchOptions)
+	if err != nil {
+		helper.updateSourceLastCheck(source.ID, "", err.Error())
+		helper.finishJob(job, wafJobStatusFailed, err.Error(), 0)
+		return nil, err
+	}
+
 	verifyResult, err := waf.VerifyPackage(fetchResult.SavedPath, waf.VerifyOptions{
 		AllowedExt:      []string{".tar.gz", ".zip"},
 		MaxPackageBytes: helper.svcCtx.Config.Waf.MaxPackageBytes,
+		ExpectedSHA256:  expectedSHA256,
 	})
 	if err != nil {
 		helper.updateSourceLastCheck(source.ID, "", err.Error())
@@ -210,9 +225,102 @@ func normalizeWafSyncFetchError(fetchErr error, hasProxy bool) error {
 			return fmt.Errorf("下载源超时（代理与直连均失败），请检查代理连通性或稍后重试")
 		}
 		return fmt.Errorf("下载源超时，请配置可用代理后重试")
-	case strings.Contains(raw, "host not allowed"):
+	case strings.Contains(raw, "host not allowed"), strings.Contains(raw, "主机不在允许列表中"):
 		return fmt.Errorf("下载源域名未加入允许列表，请联系管理员在 Waf.AllowedDomains 中添加该域名")
 	default:
 		return fetchErr
 	}
+}
+
+func (l *SyncWafSourceLogic) resolveExpectedSHA256(source *wafmodel.WafSource, downloadURL string, baseOptions waf.FetchOptions) (string, error) {
+	if source == nil {
+		return "", nil
+	}
+	checksumURL := strings.TrimSpace(source.ChecksumURL)
+	if checksumURL == "" {
+		return "", nil
+	}
+
+	checksumOptions := baseOptions
+	checksumOptions.MaxBytes = maxWafChecksumTextBytes
+
+	checksumText, err := waf.FetchText(checksumURL, checksumOptions)
+	if err != nil && strings.TrimSpace(source.ProxyURL) != "" {
+		l.Logger.Errorf("代理获取校验文件失败，改用直连: source=%s proxy=%s err=%v", source.Name, source.ProxyURL, err)
+		directOptions := checksumOptions
+		directOptions.ProxyURL = ""
+		checksumText, err = waf.FetchText(checksumURL, directOptions)
+	}
+	if err != nil {
+		return "", normalizeWafSyncFetchError(err, strings.TrimSpace(source.ProxyURL) != "")
+	}
+
+	expectedSHA256, err := parseSHA256Checksum(checksumText, targetFileNameFromURL(downloadURL))
+	if err != nil {
+		return "", fmt.Errorf("解析校验文件失败: %w", err)
+	}
+	return expectedSHA256, nil
+}
+
+func targetFileNameFromURL(rawURL string) string {
+	parsedURL, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	baseName := path.Base(strings.TrimSpace(parsedURL.Path))
+	if baseName == "." || baseName == "/" {
+		return ""
+	}
+	return baseName
+}
+
+// 解析 SHA256 校验文本，支持 "<sha256>  <filename>" 和纯哈希格式。
+func parseSHA256Checksum(content, targetFileName string) (string, error) {
+	type checksumEntry struct {
+		hash string
+		file string
+	}
+
+	var entries []checksumEntry
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !sha256HexPattern.MatchString(fields[0]) {
+			continue
+		}
+
+		fileName := ""
+		if len(fields) >= 2 {
+			fileName = path.Base(strings.TrimSpace(strings.TrimPrefix(fields[1], "*")))
+			if fileName == "." || fileName == "/" {
+				fileName = ""
+			}
+		}
+		entries = append(entries, checksumEntry{
+			hash: strings.ToLower(fields[0]),
+			file: fileName,
+		})
+	}
+
+	if len(entries) == 0 {
+		return "", fmt.Errorf("未找到有效的 64 位 SHA256 哈希")
+	}
+	if len(entries) == 1 {
+		return entries[0].hash, nil
+	}
+
+	targetBase := strings.TrimSpace(targetFileName)
+	if targetBase != "" {
+		for _, entry := range entries {
+			if entry.file == targetBase {
+				return entry.hash, nil
+			}
+		}
+	}
+
+	return "", fmt.Errorf("校验文件包含多条记录且未匹配目标文件 %s", targetBase)
 }

@@ -78,7 +78,7 @@ func (activator *Activator) ActivateVersion(version, caddyConfig string) error {
 	}
 
 	if err := activator.CaddyLoader.Adapt(caddyConfig); err != nil {
-		rollbackErr := rollbackToPrevious(activator.Store, previousCurrentTarget, caddyConfig, activator.CaddyLoader)
+		rollbackErr := rollbackToPrevious(activator, previousCurrentTarget, caddyConfig)
 		if rollbackErr != nil {
 			return fmt.Errorf("适配失败: %v，回滚失败: %v", err, rollbackErr)
 		}
@@ -86,7 +86,7 @@ func (activator *Activator) ActivateVersion(version, caddyConfig string) error {
 	}
 
 	if err := activator.CaddyLoader.Load(caddyConfig); err != nil {
-		rollbackErr := rollbackToPrevious(activator.Store, previousCurrentTarget, caddyConfig, activator.CaddyLoader)
+		rollbackErr := rollbackToPrevious(activator, previousCurrentTarget, caddyConfig)
 		if rollbackErr != nil {
 			return fmt.Errorf("加载失败: %v，回滚失败: %v", err, rollbackErr)
 		}
@@ -96,41 +96,181 @@ func (activator *Activator) ActivateVersion(version, caddyConfig string) error {
 	return nil
 }
 
-// buildLayout 在激活前把发布目录重构成 Caddy 可加载的布局。
+// 先在版本隔离目录构建规则布局，再将 active 原子切换到新布局，避免原地删除破坏线上规则。
 func (activator *Activator) buildLayout(version, releaseDir string) error {
 	layoutRoot := activator.LayoutRoot()
 	if strings.TrimSpace(layoutRoot) == "" {
 		return fmt.Errorf("布局目录为空")
 	}
 
-	// 先清理再重建，保证布局与当前版本严格一致，不残留上一个版本的文件。
-	if err := os.RemoveAll(layoutRoot); err != nil {
-		return fmt.Errorf("清理旧布局失败: %w", err)
+	versionLayoutDir := activator.Store.LayoutDir(version)
+	if err := activator.buildLayoutToDir(releaseDir, versionLayoutDir); err != nil {
+		return err
+	}
+
+	return switchActiveLayout(layoutRoot, versionLayoutDir)
+}
+
+func (activator *Activator) buildLayoutToDir(releaseDir, targetDir string) error {
+	cleanTarget := filepath.Clean(strings.TrimSpace(targetDir))
+	if cleanTarget == "" || cleanTarget == "." {
+		return fmt.Errorf("版本布局目录为空")
+	}
+
+	// 先清理再重建版本专属目录，保证布局与目标版本严格一致且不干扰其他版本。
+	if err := os.RemoveAll(cleanTarget); err != nil {
+		return fmt.Errorf("清理版本布局失败: %w", err)
+	}
+	if err := os.MkdirAll(cleanTarget, 0o755); err != nil {
+		return fmt.Errorf("创建版本布局目录失败: %w", err)
 	}
 
 	if activator.LayoutBuilder != nil {
-		return activator.LayoutBuilder(releaseDir, layoutRoot)
+		return activator.LayoutBuilder(releaseDir, cleanTarget)
 	}
 
-	_, err := BuildCRSLayout(releaseDir, layoutRoot)
+	_, err := BuildCRSLayout(releaseDir, cleanTarget)
 	return err
 }
 
-// rollbackToPrevious 在激活失败时把 current 指回上一个版本并重载配置。
-func rollbackToPrevious(store *Store, previousCurrentTarget, caddyConfig string, loader CaddyLoader) error {
+// 优先通过临时符号链接加原子重命名切换 active；若运行环境不支持目录符号链接，则备份旧 active 为 active.prev 后重命名目录。
+func switchActiveLayout(layoutRoot, targetLayoutDir string) error {
+	cleanRoot := filepath.Clean(strings.TrimSpace(layoutRoot))
+	cleanTarget := filepath.Clean(strings.TrimSpace(targetLayoutDir))
+	if cleanRoot == "" || cleanRoot == "." {
+		return fmt.Errorf("布局目录为空")
+	}
+	if !dirExists(cleanTarget) {
+		return fmt.Errorf("版本布局目录不存在: %s", cleanTarget)
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanRoot), 0o755); err != nil {
+		return fmt.Errorf("准备布局父目录失败: %w", err)
+	}
+
+	tempLink := cleanRoot + ".tmp"
+	prevPath := cleanRoot + ".prev"
+	_ = os.RemoveAll(tempLink)
+
+	if err := os.Symlink(cleanTarget, tempLink); err == nil {
+		return replaceLayoutWithSymlink(cleanRoot, tempLink, prevPath)
+	}
+
+	_ = os.RemoveAll(tempLink)
+	return replaceLayoutWithRename(cleanRoot, cleanTarget, prevPath)
+}
+
+func replaceLayoutWithSymlink(cleanRoot, tempLink, prevPath string) error {
+	info, lstatErr := os.Lstat(cleanRoot)
+	if lstatErr != nil {
+		if !os.IsNotExist(lstatErr) {
+			_ = os.RemoveAll(tempLink)
+			return fmt.Errorf("检查现有布局失败: %w", lstatErr)
+		}
+		if err := os.Rename(tempLink, cleanRoot); err != nil {
+			_ = os.RemoveAll(tempLink)
+			return fmt.Errorf("切换布局符号链接失败: %w", err)
+		}
+		_ = os.RemoveAll(prevPath)
+		return nil
+	}
+
+	// 若当前 active 本身是符号链接，优先直接用 os.Rename 原子覆盖。
+	if info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Rename(tempLink, cleanRoot); err == nil {
+			_ = os.RemoveAll(prevPath)
+			return nil
+		}
+	}
+
+	// 目标是真实目录或当前平台不支持直接覆盖已存在的目录符号链接时，先移至 active.prev 备份再完成替换。
+	if err := os.RemoveAll(prevPath); err != nil {
+		_ = os.RemoveAll(tempLink)
+		return fmt.Errorf("清理旧布局备份失败: %w", err)
+	}
+	if err := os.Rename(cleanRoot, prevPath); err != nil {
+		_ = os.RemoveAll(tempLink)
+		return fmt.Errorf("备份旧布局失败: %w", err)
+	}
+	if err := os.Rename(tempLink, cleanRoot); err != nil {
+		_ = os.Rename(prevPath, cleanRoot)
+		_ = os.RemoveAll(tempLink)
+		return fmt.Errorf("切换布局符号链接失败: %w", err)
+	}
+	_ = os.RemoveAll(prevPath)
+	return nil
+}
+
+func replaceLayoutWithRename(cleanRoot, cleanTarget, prevPath string) error {
+	if err := os.RemoveAll(prevPath); err != nil {
+		return fmt.Errorf("清理旧布局备份失败: %w", err)
+	}
+
+	backedUp := false
+	if _, lstatErr := os.Lstat(cleanRoot); lstatErr == nil {
+		if err := os.Rename(cleanRoot, prevPath); err != nil {
+			return fmt.Errorf("备份旧布局失败: %w", err)
+		}
+		backedUp = true
+	} else if !os.IsNotExist(lstatErr) {
+		return fmt.Errorf("检查现有布局失败: %w", lstatErr)
+	}
+
+	if err := os.Rename(cleanTarget, cleanRoot); err != nil {
+		if backedUp {
+			_ = os.Rename(prevPath, cleanRoot)
+		}
+		return fmt.Errorf("重命名切换布局失败: %w", err)
+	}
+	return nil
+}
+
+// 在激活失败时恢复 current 软链与 active 布局，并重载上一版配置。
+func rollbackToPrevious(activator *Activator, previousCurrentTarget, caddyConfig string) error {
+	if activator == nil || activator.Store == nil {
+		return fmt.Errorf("激活器存储为空")
+	}
+	if activator.CaddyLoader == nil {
+		return fmt.Errorf("Caddy 加载器为空")
+	}
 	if strings.TrimSpace(previousCurrentTarget) == "" {
 		return fmt.Errorf("没有可回滚的上一版 current 目标")
 	}
 
-	if err := store.SetLink(store.CurrentLinkPath(), previousCurrentTarget); err != nil {
+	if err := activator.Store.SetLink(activator.Store.CurrentLinkPath(), previousCurrentTarget); err != nil {
 		return err
 	}
 
-	if err := loader.Load(caddyConfig); err != nil {
+	if err := activator.restorePreviousLayout(previousCurrentTarget); err != nil {
+		return fmt.Errorf("恢复上一版布局失败: %w", err)
+	}
+
+	if err := activator.CaddyLoader.Load(caddyConfig); err != nil {
 		return fmt.Errorf("重载上一版配置失败: %w", err)
 	}
 
 	return nil
+}
+
+func (activator *Activator) restorePreviousLayout(previousCurrentTarget string) error {
+	layoutRoot := activator.LayoutRoot()
+	if strings.TrimSpace(layoutRoot) == "" {
+		return fmt.Errorf("布局目录为空")
+	}
+
+	previousVersion := filepath.Base(filepath.Clean(previousCurrentTarget))
+	previousLayoutDir := activator.Store.LayoutDir(previousVersion)
+	if !dirExists(previousLayoutDir) {
+		// 旧版本隔离布局不存在时，使用 previousCurrentTarget 重新构建并切回 active。
+		if buildErr := activator.buildLayoutToDir(previousCurrentTarget, previousLayoutDir); buildErr != nil {
+			prevBackupDir := layoutRoot + ".prev"
+			if dirExists(prevBackupDir) {
+				return switchActiveLayout(layoutRoot, prevBackupDir)
+			}
+			return buildErr
+		}
+	}
+
+	return switchActiveLayout(layoutRoot, previousLayoutDir)
 }
 
 func dirExists(path string) bool {
